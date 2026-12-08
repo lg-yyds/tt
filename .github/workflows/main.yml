@@ -1,83 +1,324 @@
-name: Sync N3RD
+name: Sync N3RD and update JN
 
 on:
   schedule:
     - cron: '55 02 * * *'
-  workflow_dispatch:  # 允许手动触发
+  workflow_dispatch:
 
 permissions:
   contents: write
-  actions: write   # 用于删除旧的 workflow runs
+  actions: write
+
+concurrency:
+  group: sync-n3rd-update-jn-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
-  clone:
+  sync:
     runs-on: ubuntu-latest
 
     steps:
-      # 检出当前仓库
-      - name: Checkout repository
+      - name: 检出当前仓库
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
-      # 克隆目标仓库到临时目录（不污染工作区）
-      - name: Clone n3rddd/N3RD repository
+      - name: 同步 n3rddd/N3RD
         run: |
-          echo "Cloning n3rddd/N3RD repository..."
-          git clone --depth 1 https://github.com/n3rddd/N3RD.git /tmp/N3RD
-          echo "Clone completed."
+          set -euo pipefail
+          upstream_dir="${RUNNER_TEMP}/N3RD"
+          rm -rf "${upstream_dir}"
 
-      # 同步上游文件：覆盖/新增共有文件，保留本仓库独有文件
-      - name: Sync files from upstream (keep local-only files)
-        run: |
-          echo "Syncing files from N3RD (overwrite existing + add new, keep local-only)..."
-          rsync -av --exclude='.git' /tmp/N3RD/ ./
-          echo "Sync completed."
+          git clone --depth 1 --single-branch --branch master \
+            https://github.com/n3rddd/N3RD.git "${upstream_dir}"
+          rsync -a \
+            --exclude='.git/' \
+            --exclude='.github/' \
+            "${upstream_dir}/" ./
 
-      # 复制 JN/EXT/JS/YTTV.txt 到 JN/EXT/TXT 目录
-      - name: Copy YTTV.txt to target directory
+      - name: 融合 lg-yyds/tt 内容
         run: |
-          echo "Copying YTTV.txt to JN/EXT/TXT..."
+          set -euo pipefail
+          archive_dir="${RUNNER_TEMP}/tt-extract"
+          archive_file="${RUNNER_TEMP}/tt.tar.gz"
+          rm -rf "${archive_dir}" "${archive_file}"
+          mkdir -p "${archive_dir}"
+
+          downloaded=0
+          for branch in main master; do
+            url="https://codeload.github.com/lg-yyds/tt/tar.gz/refs/heads/${branch}"
+            if curl --fail --location --show-error --silent \
+                --retry 3 --retry-all-errors --connect-timeout 15 --max-time 180 \
+                "${url}" -o "${archive_file}"; then
+              downloaded=1
+              echo "已下载 tt/${branch} 归档"
+              break
+            fi
+          done
+
+          if [ "${downloaded}" -ne 1 ]; then
+            echo '无法下载 lg-yyds/tt 的 main 或 master 归档' >&2
+            exit 1
+          fi
+
+          tar -xzf "${archive_file}" -C "${archive_dir}"
+          tt_dir="$(find "${archive_dir}" -mindepth 1 -maxdepth 1 -type d -print -quit)"
+          if [ -z "${tt_dir}" ]; then
+            echo 'tt 归档中未找到顶层目录' >&2
+            exit 1
+          fi
+
+          # tt 是 N3RD 的补充源：保留本仓库独有文件，不覆盖本工作流目录，
+          # 并排除上游自带的 workflow、README 和需由后续步骤清理的文件。
+          rsync -a \
+            --exclude='.github/' \
+            --exclude='/README.md' \
+            --exclude='/JN/雷蒙影视*' \
+            "${tt_dir}/" ./
+
+      - name: 复制 YTTV.txt
+        run: |
+          set -euo pipefail
           mkdir -p JN/EXT/TXT
           if [ -f JN/EXT/JS/YTTV.txt ]; then
-            cp JN/EXT/JS/YTTV.txt JN/EXT/TXT/
-            echo "YTTV.txt copied."
+            install -m 0644 JN/EXT/JS/YTTV.txt JN/EXT/TXT/YTTV.txt
+            echo '已复制 JN/EXT/JS/YTTV.txt'
           else
-            echo "YTTV.txt not found, skip."
+            echo '未找到 JN/EXT/JS/YTTV.txt，跳过复制'
           fi
 
-      # 提交并推送更改到自己的仓库
-      - name: Commit and push changes
+      - name: 执行 update_jn 更新与清理
+        shell: bash
         run: |
-          git config --global user.name "github-actions"
-          git config --global user.email "github-actions@github.com"
-          git add .
-          if git diff --staged --quiet; then
-            echo "No changes to commit."
-          else
-            git commit -m "Sync from n3rddd/N3RD"
-            git push origin ${{ github.ref_name }}
-          fi
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          set -Eeuo pipefail
 
-      # 清理临时克隆
-      - name: Clean up
-        run: |
-          echo "Cleaning up..."
-          rm -rf /tmp/N3RD
-          echo "Cleanup completed."
+          target_dir="${GITHUB_WORKSPACE}"
+          jn_dir="${target_dir}/JN"
+          jar_dir="${target_dir}/N3RD/J"
+          log_file="${RUNNER_TEMP}/update_jn.log"
+          mkdir -p "${target_dir}" "${jn_dir}" "${jar_dir}"
+          : > "${log_file}"
 
-      # 只保留最新 3 条工作流运行记录
-      - name: Keep only the latest 3 workflow runs
-        run: |
-          echo "Cleaning old workflow runs (keep latest 3)..."
-          gh run list \
-            --workflow="Sync N3RD" \
-            --limit 50 \
-            --json databaseId \
-            --jq '.[3:][].databaseId' | while read -r id; do
-              echo "Deleting run $id"
-              gh run delete "$id" || true
+          log_msg() {
+            printf '%s - %s\n' "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" "$*" \
+              | tee -a "${log_file}"
+          }
+
+          download_file() {
+            local url="$1"
+            local dest="$2"
+            local tmp
+            tmp="$(mktemp "${dest}.tmp.XXXXXX")"
+
+            if curl --fail --location --show-error --silent \
+                --retry 3 --retry-all-errors --connect-timeout 15 --max-time 60 \
+                "${url}" -o "${tmp}" && [ -s "${tmp}" ]; then
+              chmod 0644 "${tmp}"
+              mv -f "${tmp}" "${dest}"
+              log_msg "下载成功: ${dest}"
+            else
+              rm -f "${tmp}"
+              log_msg "下载失败，保留原文件: ${url}"
+              return 0
+            fi
+          }
+
+          cleanup_jn_files() {
+            local removed=0
+            while IFS= read -r -d '' file; do
+              rm -f "${file}"
+              removed=$((removed + 1))
+            done < <(find "${jn_dir}" -maxdepth 1 -type f -name '雷蒙影视*' -print0)
+            log_msg "清理 JN/雷蒙影视* 文件 ${removed} 个"
+          }
+
+          cleanup_unused_jars() {
+            local lem_json="${jn_dir}/lem.json"
+            if [ ! -f "${lem_json}" ] || [ ! -d "${jar_dir}" ]; then
+              log_msg '缺少 JN/lem.json 或 N3RD/J，跳过清理 JAR'
+              return 0
+            fi
+
+            local keep_jars
+            keep_jars="$(python3 - "${lem_json}" <<'PY'
+          import re
+          import sys
+
+          path = sys.argv[1]
+          found = set()
+          pattern = re.compile(r'"spider"\s*:\s*"[^";]*/([^"/;]+\.jar)(?:;[^"]*)?"')
+          try:
+              with open(path, encoding='utf-8') as handle:
+                  for line in handle:
+                      if re.match(r'^\s*//', line):
+                          continue
+                      match = pattern.search(line)
+                      if match:
+                          found.add(match.group(1))
+          except (OSError, UnicodeError):
+              sys.exit(0)
+
+          for item in sorted(found):
+              print(item)
+          PY
+            )"
+
+            if [ -z "${keep_jars}" ]; then
+              log_msg '未能从 JN/lem.json 提取有效 JAR，跳过清理'
+              return 0
+            fi
+
+            declare -A keep=()
+            while IFS= read -r jar_name; do
+              [ -n "${jar_name}" ] && keep["${jar_name}"]=1
+            done <<< "${keep_jars}"
+
+            for jar_name in "${!keep[@]}"; do
+              if [ ! -f "${jar_dir}/${jar_name}" ]; then
+                log_msg "lem.json 引用的 JAR 不存在，跳过清理: ${jar_name}"
+                return 0
+              fi
             done
-          echo "Cleanup of old runs completed."
+
+            local removed=0
+            for jar_path in "${jar_dir}"/*.jar; do
+              [ -f "${jar_path}" ] || continue
+              local jar_name="${jar_path##*/}"
+              if [ -z "${keep[${jar_name}]+x}" ]; then
+                rm -f "${jar_path}"
+                removed=$((removed + 1))
+              fi
+            done
+            log_msg "保留 ${#keep[@]} 个 JAR，清理 ${removed} 个无用 JAR"
+          }
+
+          update_1989_m3u() {
+            local src_url='https://iptv.yang-1989.xyz/playlist.m3u'
+            local dest_m3u="${jn_dir}/1989.m3u"
+            local raw_file filtered_file
+            raw_file="$(mktemp "${dest_m3u}.raw.XXXXXX")"
+            filtered_file="$(mktemp "${dest_m3u}.filtered.XXXXXX")"
+
+            if ! curl --fail --location --show-error --silent \
+                --retry 3 --retry-all-errors --connect-timeout 15 --max-time 60 \
+                "${src_url}" -o "${raw_file}"; then
+              rm -f "${raw_file}" "${filtered_file}"
+              log_msg "1989 源下载失败，保留现有文件: ${dest_m3u}"
+              return 0
+            fi
+
+            local first_line
+            IFS= read -r first_line < "${raw_file}" || true
+            if [[ "${first_line}" != \#EXTM3U* ]]; then
+              rm -f "${raw_file}" "${filtered_file}"
+              log_msg "1989 源内容异常，保留现有文件: ${dest_m3u}"
+              return 0
+            fi
+
+            awk '
+              /^#EXTINF/ {
+                skip = ($0 ~ /免費訂閲|請勿販賣|溫馨提示/)
+                if (!skip) print
+                next
+              }
+              skip { skip = 0; next }
+              { print }
+            ' "${raw_file}" > "${filtered_file}"
+
+            IFS= read -r first_line < "${filtered_file}" || true
+            if [ -s "${filtered_file}" ] && [[ "${first_line}" == \#EXTM3U* ]]; then
+              chmod 0644 "${filtered_file}"
+              mv -f "${filtered_file}" "${dest_m3u}"
+              log_msg "已过滤并生成: ${dest_m3u}"
+            else
+              log_msg "1989 过滤结果异常，保留现有文件: ${dest_m3u}"
+            fi
+            rm -f "${raw_file}" "${filtered_file}"
+          }
+
+          update_ttt_json() {
+            local ttt_json="${jn_dir}/ttt.json"
+            local tmp_json
+            if [ ! -f "${ttt_json}" ]; then
+              log_msg '未找到 JN/ttt.json，跳过本地链接替换'
+              return 0
+            fi
+
+            tmp_json="$(mktemp "${ttt_json}.tmp.XXXXXX")"
+            python3 - "${ttt_json}" "${tmp_json}" <<'PY'
+          import sys
+
+          source, target = sys.argv[1:]
+          text = open(source, encoding='utf-8').read()
+          replacements = {
+              'https://ghproxy.cc/https://raw.githubusercontent.com/lg-yyds/gdtvapi/refs/heads/master/output/result_new.txt': './result_new.txt',
+              'https://raw.githubusercontent.com/lg-yyds/gdtvapi/refs/heads/master/output/result_new.txt': './result_new.txt',
+              'https://raw.githubusercontent.com/lg-yyds/gdtvapi/master/output/result_new.txt': './result_new.txt',
+              'https://iptv.yang-1989.xyz/playlist.m3u': './1989.m3u',
+              'https://raw.githubusercontent.com/lg-yyds/gdtvapi/refs/heads/master/output/1989.m3u': './1989.m3u',
+              'https://raw.githubusercontent.com/lg-yyds/gdtvapi/master/output/1989.m3u': './1989.m3u',
+          }
+          for old, new in replacements.items():
+              text = text.replace(old, new)
+          open(target, 'w', encoding='utf-8', newline='').write(text)
+          PY
+            chmod 0644 "${tmp_json}"
+            mv -f "${tmp_json}" "${ttt_json}"
+            log_msg "已更新: ${ttt_json}"
+          }
+
+          cleanup_jn_files
+          cleanup_unused_jars
+          download_file \
+            'https://raw.githubusercontent.com/lg-yyds/gdtvapi/refs/heads/master/output/result_new.txt' \
+            "${jn_dir}/result_new.txt"
+          download_file \
+            'https://raw.githubusercontent.com/lg-yyds/gdtvapi/refs/heads/master/output/result_new.m3u' \
+            "${jn_dir}/result_new.m3u"
+          update_1989_m3u
+          update_ttt_json
+
+          {
+            echo '### update_jn 执行日志'
+            echo
+            cat "${log_file}"
+          } >> "${GITHUB_STEP_SUMMARY}"
+
+      - name: 提交并推送更新
+        run: |
+          set -euo pipefail
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add --all
+          if git diff --cached --quiet; then
+            echo '没有需要提交的变更'
+            exit 0
+          fi
+          git commit -m '同步 N3RD 并更新 JN 数据'
+          git push origin "${GITHUB_REF_NAME}"
+
+      - name: 清理旧的工作流运行记录
+        if: always()
+        continue-on-error: true
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -u
+          workflow_file="${GITHUB_WORKFLOW_REF%%@*}"
+          workflow_file="${workflow_file##*/}"
+          runs="$(gh api --paginate \
+            "repos/${GITHUB_REPOSITORY}/actions/workflows/${workflow_file}/runs?per_page=100" \
+            --jq '.workflow_runs[] | [.id, .status, .created_at] | @tsv' \
+            | sort -t $'\t' -k3,3r -k1,1nr || true)"
+
+          count=0
+          while IFS=$'\t' read -r run_id status _created_at; do
+            [ -n "${run_id}" ] || continue
+            count=$((count + 1))
+            if [ "${count}" -le 3 ] || [ "${run_id}" = "${GITHUB_RUN_ID}" ] \
+                || [ "${status}" != 'completed' ]; then
+              continue
+            fi
+            echo "删除运行记录: ${run_id}"
+            gh run delete "${run_id}" || true
+          done <<< "${runs}"
