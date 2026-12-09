@@ -34,47 +34,8 @@ jobs:
           rsync -a \
             --exclude='.git/' \
             --exclude='.github/' \
-            "${upstream_dir}/" ./
-
-      - name: 融合 lg-yyds/tt 内容
-        run: |
-          set -euo pipefail
-          archive_dir="${RUNNER_TEMP}/tt-extract"
-          archive_file="${RUNNER_TEMP}/tt.tar.gz"
-          rm -rf "${archive_dir}" "${archive_file}"
-          mkdir -p "${archive_dir}"
-
-          downloaded=0
-          for branch in main master; do
-            url="https://codeload.github.com/lg-yyds/tt/tar.gz/refs/heads/${branch}"
-            if curl --fail --location --show-error --silent \
-                --retry 3 --retry-all-errors --connect-timeout 15 --max-time 180 \
-                "${url}" -o "${archive_file}"; then
-              downloaded=1
-              echo "已下载 tt/${branch} 归档"
-              break
-            fi
-          done
-
-          if [ "${downloaded}" -ne 1 ]; then
-            echo '无法下载 lg-yyds/tt 的 main 或 master 归档' >&2
-            exit 1
-          fi
-
-          tar -xzf "${archive_file}" -C "${archive_dir}"
-          tt_dir="$(find "${archive_dir}" -mindepth 1 -maxdepth 1 -type d -print -quit)"
-          if [ -z "${tt_dir}" ]; then
-            echo 'tt 归档中未找到顶层目录' >&2
-            exit 1
-          fi
-
-          # tt 是 N3RD 的补充源：保留本仓库独有文件，不覆盖本工作流目录，
-          # 并排除上游自带的 workflow、README 和需由后续步骤清理的文件。
-          rsync -a \
-            --exclude='.github/' \
-            --exclude='/README.md' \
             --exclude='/JN/雷蒙影视*' \
-            "${tt_dir}/" ./
+            "${upstream_dir}/" ./
 
       - name: 复制 YTTV.txt
         run: |
@@ -94,7 +55,7 @@ jobs:
 
           target_dir="${GITHUB_WORKSPACE}"
           jn_dir="${target_dir}/JN"
-          jar_dir="${target_dir}/N3RD/J"
+          jar_dir="${jn_dir}/N3RD/J"
           log_file="${RUNNER_TEMP}/update_jn.log"
           mkdir -p "${target_dir}" "${jn_dir}" "${jar_dir}"
           : > "${log_file}"
