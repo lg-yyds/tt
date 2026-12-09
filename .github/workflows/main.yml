@@ -56,14 +56,7 @@ jobs:
           target_dir="${GITHUB_WORKSPACE}"
           jn_dir="${target_dir}/JN"
           jar_dir="${jn_dir}/N3RD/J"
-          log_file="${RUNNER_TEMP}/update_jn.log"
           mkdir -p "${target_dir}" "${jn_dir}" "${jar_dir}"
-          : > "${log_file}"
-
-          log_msg() {
-            printf '%s - %s\n' "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" "$*" \
-              | tee -a "${log_file}"
-          }
 
           download_file() {
             local url="$1"
@@ -76,27 +69,21 @@ jobs:
                 "${url}" -o "${tmp}" && [ -s "${tmp}" ]; then
               chmod 0644 "${tmp}"
               mv -f "${tmp}" "${dest}"
-              log_msg "下载成功: ${dest}"
             else
               rm -f "${tmp}"
-              log_msg "下载失败，保留原文件: ${url}"
               return 0
             fi
           }
 
           cleanup_jn_files() {
-            local removed=0
             while IFS= read -r -d '' file; do
               rm -f "${file}"
-              removed=$((removed + 1))
             done < <(find "${jn_dir}" -maxdepth 1 -type f -name '雷蒙影视*' -print0)
-            log_msg "清理 JN/雷蒙影视* 文件 ${removed} 个"
           }
 
           cleanup_unused_jars() {
             local lem_json="${jn_dir}/lem.json"
             if [ ! -f "${lem_json}" ] || [ ! -d "${jar_dir}" ]; then
-              log_msg '缺少 JN/lem.json 或 N3RD/J，跳过清理 JAR'
               return 0
             fi
 
@@ -125,7 +112,6 @@ jobs:
             )"
 
             if [ -z "${keep_jars}" ]; then
-              log_msg '未能从 JN/lem.json 提取有效 lem*.jar，跳过清理'
               return 0
             fi
 
@@ -136,22 +122,18 @@ jobs:
 
             for jar_name in "${!keep[@]}"; do
               if [ ! -f "${jar_dir}/${jar_name}" ]; then
-                log_msg "lem.json 引用的 JAR 不存在，跳过清理: ${jar_name}"
                 return 0
               fi
             done
 
-            local removed=0
             # 只清理 lem 系列历史版本，其他插件 JAR 不参与清理。
             for jar_path in "${jar_dir}"/lem*.jar; do
               [ -f "${jar_path}" ] || continue
               local jar_name="${jar_path##*/}"
               if [ -z "${keep[${jar_name}]+x}" ]; then
                 rm -f "${jar_path}"
-                removed=$((removed + 1))
               fi
             done
-            log_msg "保留 ${#keep[@]} 个引用的 lem JAR，清理 ${removed} 个旧 lem JAR；其他 JAR 不变"
           }
 
           update_1989_m3u() {
@@ -165,7 +147,6 @@ jobs:
                 --retry 3 --retry-all-errors --connect-timeout 15 --max-time 60 \
                 "${src_url}" -o "${raw_file}"; then
               rm -f "${raw_file}" "${filtered_file}"
-              log_msg "1989 源下载失败，保留现有文件: ${dest_m3u}"
               return 0
             fi
 
@@ -173,7 +154,6 @@ jobs:
             IFS= read -r first_line < "${raw_file}" || true
             if [[ "${first_line}" != \#EXTM3U* ]]; then
               rm -f "${raw_file}" "${filtered_file}"
-              log_msg "1989 源内容异常，保留现有文件: ${dest_m3u}"
               return 0
             fi
 
@@ -191,9 +171,6 @@ jobs:
             if [ -s "${filtered_file}" ] && [[ "${first_line}" == \#EXTM3U* ]]; then
               chmod 0644 "${filtered_file}"
               mv -f "${filtered_file}" "${dest_m3u}"
-              log_msg "已过滤并生成: ${dest_m3u}"
-            else
-              log_msg "1989 过滤结果异常，保留现有文件: ${dest_m3u}"
             fi
             rm -f "${raw_file}" "${filtered_file}"
           }
@@ -202,7 +179,6 @@ jobs:
             local ttt_json="${jn_dir}/ttt.json"
             local tmp_json
             if [ ! -f "${ttt_json}" ]; then
-              log_msg '未找到 JN/ttt.json，跳过本地链接替换'
               return 0
             fi
 
@@ -226,7 +202,6 @@ jobs:
           PY
             chmod 0644 "${tmp_json}"
             mv -f "${tmp_json}" "${ttt_json}"
-            log_msg "已更新: ${ttt_json}"
           }
 
           cleanup_jn_files
@@ -239,12 +214,6 @@ jobs:
             "${jn_dir}/result_new.m3u"
           update_1989_m3u
           update_ttt_json
-
-          {
-            echo '### update_jn 执行日志'
-            echo
-            cat "${log_file}"
-          } >> "${GITHUB_STEP_SUMMARY}"
 
       - name: 提交并推送更新
         run: |
