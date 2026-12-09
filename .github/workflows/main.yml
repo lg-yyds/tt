@@ -114,7 +114,7 @@ jobs:
                       if re.match(r'^\s*//', line):
                           continue
                       match = pattern.search(line)
-                      if match:
+                      if match and match.group(1).startswith('lem'):
                           found.add(match.group(1))
           except (OSError, UnicodeError):
               sys.exit(0)
@@ -125,7 +125,7 @@ jobs:
             )"
 
             if [ -z "${keep_jars}" ]; then
-              log_msg '未能从 JN/lem.json 提取有效 JAR，跳过清理'
+              log_msg '未能从 JN/lem.json 提取有效 lem*.jar，跳过清理'
               return 0
             fi
 
@@ -142,7 +142,8 @@ jobs:
             done
 
             local removed=0
-            for jar_path in "${jar_dir}"/*.jar; do
+            # 只清理 lem 系列历史版本，其他插件 JAR 不参与清理。
+            for jar_path in "${jar_dir}"/lem*.jar; do
               [ -f "${jar_path}" ] || continue
               local jar_name="${jar_path##*/}"
               if [ -z "${keep[${jar_name}]+x}" ]; then
@@ -150,7 +151,7 @@ jobs:
                 removed=$((removed + 1))
               fi
             done
-            log_msg "保留 ${#keep[@]} 个 JAR，清理 ${removed} 个无用 JAR"
+            log_msg "保留 ${#keep[@]} 个引用的 lem JAR，清理 ${removed} 个旧 lem JAR；其他 JAR 不变"
           }
 
           update_1989_m3u() {
