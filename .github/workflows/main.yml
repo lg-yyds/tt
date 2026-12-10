@@ -224,7 +224,7 @@ jobs:
           python-version: '3.11'
 
       # 清理代码内嵌在受 rsync 排除保护的 .github 工作流中，无需额外上传脚本。
-      - name: 清理 lem JAR 公告并覆盖原文件
+      - name: 清理 JAR 公告并覆盖原文件
         shell: bash
         run: |
           set -euo pipefail
@@ -485,14 +485,6 @@ jobs:
           if __name__ == "__main__":
               main()
           PY
-
-      - name: 上传 JAR 清理校验报告
-        uses: actions/upload-artifact@v4
-        with:
-          name: jar-notice-verification
-          path: ${{ runner.temp }}/jar-notice-reports/verification.json
-          if-no-files-found: error
-          retention-days: 7
 
       - name: 提交并推送更新
         run: |
