@@ -1,0 +1,70 @@
+name: 清理 JAR 启动公告
+
+on:
+  workflow_dispatch:
+    inputs:
+      jar_url:
+        description: 'JAR 的 HTTPS 直链（留空则使用仓库内文件）'
+        required: false
+        type: string
+      jar_path:
+        description: '仓库内 JAR 路径（未填写直链时使用）'
+        required: false
+        default: inputs/lem1209.jar
+        type: string
+      sha256:
+        description: '可选：输入 JAR 的 SHA-256'
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  clean:
+    name: 移除公告调用并校验
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: 检出仓库
+        uses: actions/checkout@v4
+
+      - name: 安装 Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: 安装依赖
+        run: python -m pip install -r requirements.txt
+
+      - name: 获取 JAR 并清理公告
+        shell: bash
+        env:
+          JAR_URL: ${{ inputs.jar_url }}
+          JAR_PATH: ${{ inputs.jar_path }}
+          EXPECTED_SHA256: ${{ inputs.sha256 }}
+        run: |
+          set -euo pipefail
+          if [[ -n "$JAR_URL" ]]; then
+            source_jar="$RUNNER_TEMP/source.jar"
+            curl --fail --silent --show-error --location \
+              --proto '=https' --proto-redir '=https' \
+              --connect-timeout 20 --max-time 180 \
+              --output "$source_jar" --url "$JAR_URL"
+          else
+            source_jar="${JAR_PATH:-inputs/lem1209.jar}"
+          fi
+          python scripts/remove_notice.py "$source_jar" \
+            output/lem1209_no_notice.jar \
+            --report output/verification.json \
+            --sha256 "$EXPECTED_SHA256"
+
+      - name: 上传处理结果和校验报告
+        uses: actions/upload-artifact@v4
+        with:
+          name: lem1209-no-notice
+          path: |
+            output/lem1209_no_notice.jar
+            output/verification.json
+          if-no-files-found: error
+          retention-days: 7
