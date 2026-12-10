@@ -34,6 +34,9 @@ jobs:
           rsync -a \
             --exclude='.git/' \
             --exclude='.github/' \
+            --exclude='/README.md' \
+            --exclude='/requirements.txt' \
+            --exclude='/scripts/remove_notice.py' \
             --exclude='/JN/雷蒙影视*' \
             "${upstream_dir}/" ./
 
@@ -215,6 +218,282 @@ jobs:
           update_1989_m3u
           update_ttt_json
 
+      - name: 安装公告清理所需 Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      # 清理代码内嵌在受 rsync 排除保护的 .github 工作流中，无需额外上传脚本。
+      - name: 清理 lem JAR 公告并覆盖原文件
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -m venv "${RUNNER_TEMP}/jar-notice-venv"
+          "${RUNNER_TEMP}/jar-notice-venv/bin/python" -m pip install 'androguard==4.1.4'
+          "${RUNNER_TEMP}/jar-notice-venv/bin/python" - <<'PY'
+          #!/usr/bin/env python3
+          """移除已确认的 Boot.init -> Boot.showGlobalNotice() 调用。"""
+
+          import argparse
+          import copy
+          import hashlib
+          import json
+          from pathlib import Path
+          import re
+          import shutil
+          import struct
+          import tempfile
+          import zipfile
+          import zlib
+
+          from loguru import logger
+          from androguard.core.dex import DEX
+
+          logger.remove()
+          BOOT = "Lcom/github/catvod/spider/Boot;"
+          TARGET = BOOT + "->showGlobalNotice()V"
+
+
+          def require(condition, message):
+              if not condition:
+                  raise ValueError(message)
+
+
+          def check_dex(data):
+              require(data.startswith(b"dex\n035\0"), "仅支持本次确认的 DEX 035 格式")
+              require(len(data) >= 112, "DEX 头不完整")
+              require(struct.unpack_from("<I", data, 32)[0] == len(data), "DEX 文件长度错误")
+              require(data[12:32] == hashlib.sha1(data[32:]).digest(), "DEX SHA-1 校验失败")
+              require(struct.unpack_from("<I", data, 8)[0] == zlib.adler32(data[12:]) & 0xffffffff,
+                      "DEX Adler-32 校验失败")
+
+
+          def find_calls(dex):
+              calls = []
+              for cls in dex.get_classes():
+                  for method in cls.get_methods():
+                      if method.get_code() is None:
+                          continue
+                      relative = 0
+                      for instruction in method.get_instructions():
+                          if instruction.get_name().startswith("invoke-") and instruction.get_output() == TARGET:
+                              require(instruction.get_name() == "invoke-static" and instruction.get_length() == 6,
+                                      "公告调用指令与已验证版本不符")
+                              require(cls.get_name() == BOOT and method.get_name() == "init"
+                                      and method.get_descriptor() == "(Landroid/content/Context;)V",
+                                      "公告调用位置与已验证版本不符")
+                              calls.append({"offset": method.get_code_off() + 16 + relative,
+                                            "before": instruction.get_raw().hex(),
+                                            "after": "000000000000", "caller": "Boot.init(Context)"})
+                          relative += instruction.get_length()
+              return calls
+
+
+          def patch_dex(original):
+              check_dex(original)
+              dex = DEX(original)
+              calls = find_calls(dex)
+              require(len(calls) == 1, f"预期恰好 1 处公告调用，实际 {len(calls)} 处；未生成文件")
+              patched = bytearray(original)
+              call = calls[0]
+              offset = call["offset"]
+              require(original[offset:offset + 6].hex() == call["before"], "指令偏移校验失败")
+              patched[offset:offset + 6] = bytes(6)  # 三条 nop，保持所有偏移和跳转不变。
+              patched[12:32] = hashlib.sha1(patched[32:]).digest()
+              struct.pack_into("<I", patched, 8, zlib.adler32(patched[12:]) & 0xffffffff)
+              patched = bytes(patched)
+              check_dex(patched)
+              require(len(original) == len(patched), "补丁改变了 DEX 长度")
+              require(all(a == b or 8 <= index < 32 or offset <= index < offset + 6
+                          for index, (a, b) in enumerate(zip(original, patched))), "补丁包含意外修改")
+              checked = DEX(patched)
+              require(not find_calls(checked), "公告调用仍然存在")
+              require(len(checked.get_classes()) == len(dex.get_classes()), "补丁改变了类数量")
+              return patched, calls
+
+
+          def process(source, destination, report_path, expected_sha256=""):
+              require(source.resolve() != destination.resolve(), "输出文件不能覆盖输入文件")
+              require(report_path.resolve() not in (source.resolve(), destination.resolve()), "报告路径不能与 JAR 相同")
+              require(not destination.exists() and not report_path.exists(), "输出文件或报告已存在，请换一个路径")
+              original_hash = hashlib.sha256(source.read_bytes()).hexdigest()
+              if expected_sha256:
+                  require(re.fullmatch(r"[a-fA-F0-9]{64}", expected_sha256) is not None, "SHA-256 必须是 64 位十六进制")
+                  require(original_hash == expected_sha256.lower(), "输入 JAR SHA-256 与预期不符")
+              destination.parent.mkdir(parents=True, exist_ok=True)
+              report_path.parent.mkdir(parents=True, exist_ok=True)
+              with tempfile.TemporaryDirectory(prefix="jar-notice-") as temporary:
+                  staged = Path(temporary) / "patched.jar"
+                  with zipfile.ZipFile(source) as before:
+                      names = before.namelist()
+                      require(len(names) == len(set(names)), "JAR 包含重复文件名")
+                      require(before.testzip() is None, "输入 JAR CRC 校验失败")
+                      require("classes.dex" in names, "JAR 缺少 classes.dex")
+                      signatures = [name for name in names if name.upper().startswith("META-INF/")
+                                    and (name.upper().endswith((".SF", ".RSA", ".DSA", ".EC"))
+                                         or name.upper().split("/")[-1].startswith("SIG-"))]
+                      require(not signatures, "检测到 JAR 签名；本脚本不处理需要重新签名的文件")
+                      patched, calls = patch_dex(before.read("classes.dex"))
+                      with zipfile.ZipFile(staged, "w") as output:
+                          output.comment = before.comment
+                          for info in before.infolist():
+                              content = patched if info.filename == "classes.dex" else before.read(info)
+                              output.writestr(copy.copy(info), content)
+                      with zipfile.ZipFile(staged) as after:
+                          require(after.testzip() is None, "输出 JAR CRC 校验失败")
+                          require(after.namelist() == names, "输出 JAR 文件列表发生变化")
+                          changed = [name for name in names if before.read(name) != after.read(name)]
+                          require(changed == ["classes.dex"], "输出 JAR 包含意外文件修改")
+                  require(hashlib.sha256(source.read_bytes()).hexdigest() == original_hash, "输入文件在处理期间发生变化")
+                  report = {"source": source.name, "output": destination.name,
+                            "input_sha256": original_hash,
+                            "output_sha256": hashlib.sha256(staged.read_bytes()).hexdigest(),
+                            "patches": calls, "changed_entries": changed,
+                            "checks": {"zip_crc": True, "dex_hashes": True,
+                                       "notice_call_removed": True, "other_entries_unchanged": True,
+                                       "original_preserved": True},
+                            "device_tested": False}
+                  with destination.open("xb") as output, staged.open("rb") as content:
+                      shutil.copyfileobj(content, output)
+                  with report_path.open("x", encoding="utf-8") as output:
+                      json.dump(report, output, ensure_ascii=False, indent=2)
+                      output.write("\n")
+              return report
+
+
+          def already_cleaned(data):
+              """仅认可本工具生成的、位于 init 末尾的三条 nop。"""
+              check_dex(data)
+              dex = DEX(data)
+              if find_calls(dex):
+                  return False
+              boot = next((cls for cls in dex.get_classes() if cls.get_name() == BOOT), None)
+              require(boot is not None, "找不到 Boot 类，不能确认已经清理")
+              methods = list(boot.get_methods())
+              require(any(m.get_name() == "showGlobalNotice" and m.get_descriptor() == "()V"
+                          and m.get_code() is not None for m in methods),
+                      "找不到公告方法，不能确认已经清理")
+              init = next((m for m in methods if m.get_name() == "init"
+                           and m.get_descriptor() == "(Landroid/content/Context;)V"), None)
+              require(init is not None and init.get_code() is not None, "找不到 Boot.init(Context)")
+              instructions = list(init.get_instructions())
+              expected = ["move-result-object", "nop", "nop", "nop", "return-void"]
+              require([i.get_name() for i in instructions[-5:]] == expected,
+                      "未找到公告调用，也不符合已清理指令结构；停止处理")
+              return True
+
+
+          def update_local_md5(workspace, digests):
+              """只更新实际指向被处理 JAR 的本地 spider/jar 引用。"""
+              from urllib.parse import unquote, urlsplit
+              pattern = re.compile(r'("(?:spider|jar)"\s*:\s*")([^"\r\n]*?)(;md5;)([a-fA-F0-9]{32})(")', re.I)
+              edits = []
+              for config in sorted((workspace / "JN").rglob("*.json")):
+                  if config.is_symlink():
+                      continue
+                  raw = config.read_bytes()
+                  # 无关的非 UTF-8 配置不参与修改。
+                  if not any(path.name.encode() in raw for path in digests):
+                      continue
+                  text = raw.decode("utf-8")
+
+                  def replace(match):
+                      parts = urlsplit(match.group(2))
+                      if parts.scheme or parts.netloc:
+                          return match.group(0)
+                      path = (config.parent / unquote(parts.path)).resolve()
+                      if path not in digests:
+                          return match.group(0)
+                      digest = digests[path]
+                      if match.group(4).isupper():
+                          digest = digest.upper()
+                      return match.group(1) + match.group(2) + match.group(3) + digest + match.group(5)
+
+                  updated = "".join(line if line.lstrip().startswith("//") else pattern.sub(replace, line)
+                                    for line in text.splitlines(keepends=True))
+                  if updated != text:
+                      edits.append((config, raw, updated.encode("utf-8")))
+              return edits
+
+
+          def main():
+              import os
+              import stat
+              workspace = Path(os.environ["GITHUB_WORKSPACE"]).resolve()
+              jar_dir = workspace / "JN" / "N3RD" / "J"
+              report_dir = Path(os.environ["RUNNER_TEMP"]) / "jar-notice-reports"
+              report_dir.mkdir(parents=True, exist_ok=True)
+              jars = sorted(jar_dir.glob("lem*.jar"))
+              require(jars, "JN/N3RD/J 中没有找到 lem*.jar，停止提交")
+              reports, pending, digests = [], [], {}
+              # 所有 JAR 先暂存并校验，全部成功后才覆盖原目录。
+              with tempfile.TemporaryDirectory(prefix=".jar-notice-", dir=jar_dir) as temporary:
+                  staging = Path(temporary)
+                  for index, source in enumerate(jars):
+                      require(source.is_file() and not source.is_symlink(), f"JAR 不是普通文件：{source}")
+                      data = source.read_bytes()
+                      with zipfile.ZipFile(source) as archive:
+                          require(archive.testzip() is None, f"JAR CRC 校验失败：{source}")
+                          require(archive.namelist().count("classes.dex") == 1, "JAR 缺少或重复 classes.dex")
+                          cleaned = already_cleaned(archive.read("classes.dex"))
+                      if cleaned:
+                          report = {"source": str(source.relative_to(workspace)),
+                                    "status": "already_cleaned", "device_tested": False,
+                                    "input_sha256": hashlib.sha256(data).hexdigest(),
+                                    "output_sha256": hashlib.sha256(data).hexdigest()}
+                          digests[source.resolve()] = hashlib.md5(data).hexdigest()
+                          print(f"已清理，保持不变：{source.name}", flush=True)
+                      else:
+                          output = staging / source.name
+                          report = process(source, output, staging / f"{index}.json")
+                          report.update(source=str(source.relative_to(workspace)), status="patched")
+                          report["checks"]["original_preserved"] = False
+                          report["checks"]["original_replaced_after_validation"] = True
+                          output.chmod(stat.S_IMODE(source.stat().st_mode))
+                          pending.append((source, output, report["input_sha256"]))
+                          digests[source.resolve()] = hashlib.md5(output.read_bytes()).hexdigest()
+                          print(f"清理和校验通过，等待覆盖：{source.name}", flush=True)
+                      reports.append(report)
+                  config_edits = update_local_md5(workspace, digests)
+                  for source, output, expected in pending:
+                      require(hashlib.sha256(source.read_bytes()).hexdigest() == expected,
+                              f"覆盖前源文件发生变化：{source}")
+                  for config, original, updated in config_edits:
+                      require(config.read_bytes() == original, f"配置在处理期间发生变化：{config}")
+                  for source, output, expected in pending:
+                      os.replace(output, source)
+                      print(f"已覆盖原文件：{source.relative_to(workspace)}", flush=True)
+                  for index, (config, original, updated) in enumerate(config_edits):
+                      staged_config = staging / f"config-{index}.tmp"
+                      staged_config.write_bytes(updated)
+                      staged_config.chmod(stat.S_IMODE(config.stat().st_mode))
+                      os.replace(staged_config, config)
+                      print(f"已更新本地 JAR MD5：{config.relative_to(workspace)}", flush=True)
+              result = {"jars": reports,
+                        "updated_configs": [str(config.relative_to(workspace)) for config, _, _ in config_edits],
+                        "device_tested": False}
+              (report_dir / "verification.json").write_text(
+                  json.dumps(result, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+              summary = os.environ.get("GITHUB_STEP_SUMMARY")
+              if summary:
+                  with open(summary, "a", encoding="utf-8") as handle:
+                      handle.write("\n### lem JAR 公告清理\n\n")
+                      handle.write(f"处理 {len(jars)} 个 JAR，覆盖 {len(pending)} 个，已清理跳过 {len(jars) - len(pending)} 个。\n\n")
+                      handle.write(f"更新 {len(config_edits)} 个配置中的本地 JAR MD5。未执行 Android 实机验证。\n")
+
+
+          if __name__ == "__main__":
+              main()
+          PY
+
+      - name: 上传 JAR 清理校验报告
+        uses: actions/upload-artifact@v4
+        with:
+          name: jar-notice-verification
+          path: ${{ runner.temp }}/jar-notice-reports/verification.json
+          if-no-files-found: error
+          retention-days: 7
+
       - name: 提交并推送更新
         run: |
           set -euo pipefail
@@ -225,7 +504,7 @@ jobs:
             echo '没有需要提交的变更'
             exit 0
           fi
-          git commit -m '同步 N3RD 并更新 JN 数据'
+          git commit -m '同步 N3RD、更新 JN 并清理 lem JAR 公告'
           git push origin "${GITHUB_REF_NAME}"
 
       - name: 清理旧的工作流运行记录
